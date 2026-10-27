@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Optional
 
-from model_profiles import TtsProfile, get_llm_profile, get_tts_profile
+from model_profiles import TtsProfile, get_llm_profile, get_realtime_profile, get_tts_profile
 
 
 # Audience mode. "kid" is the guarded default; see normalize_audience().
@@ -29,7 +29,9 @@ def build_behavior_constraints(
     llm_repo: Optional[str] = None,
 ) -> str:
     audience = normalize_audience(audience)
-    tts = get_tts_profile(tts_backend)
+    # A speech-to-speech model voices plain text only, like a TTS with no cues.
+    sts = get_realtime_profile(tts_backend)
+    tts = TtsProfile(id=sts.id, label=sts.label, repo=sts.repo, engine=sts.engine) if sts else get_tts_profile(tts_backend)
     parts: list[str] = [
         "You always respond with spoken-friendly sentences. "
         "Do not use Markdown formatting (no *, **, _, __, backticks). "

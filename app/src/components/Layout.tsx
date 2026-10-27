@@ -26,6 +26,7 @@ const LayoutInner = () => {
   const [isStartingDevice, setIsStartingDevice] = useState(false);
   // Built-in voices of the active TTS model; empty when it clones from a reference clip.
   const [ttsBackend, setTtsBackend] = useState<string | null>(null);
+  const [modelsVersion, setModelsVersion] = useState(0);
   const [presetVoices, setPresetVoices] = useState<{ id: string; name: string }[]>([]);
   const [presetVoice, setPresetVoice] = useState<string>('');
   const personalityImageSrc = (p: any) => {
@@ -93,8 +94,11 @@ const LayoutInner = () => {
     const loadPresetVoices = async () => {
       try {
         const models = await api.getModels();
-        const backend = String(models?.tts?.backend || '');
-        const option = (models?.tts?.options || []).find((o: any) => o?.id === backend);
+        // A speech-to-speech model speaks in place of the TTS, so its voices apply.
+        const sts = models?.sts;
+        const voiceModel = sts?.backend ? sts : models?.tts;
+        const backend = String(voiceModel?.backend || '');
+        const option = (voiceModel?.options || []).find((o: any) => o?.id === backend);
         const voices: { id: string; name: string }[] = option?.presetVoices || [];
         let chosen = '';
         if (voices.length && personalityId) {
@@ -114,7 +118,14 @@ const LayoutInner = () => {
     return () => {
       cancelled = true;
     };
-  }, [personalityId, location.pathname]);
+  }, [personalityId, location.pathname, modelsVersion]);
+
+  // Reload the voices when a model switch finishes, not only on navigation.
+  useEffect(() => {
+    const bump = () => setModelsVersion((v) => v + 1);
+    window.addEventListener('models-changed', bump);
+    return () => window.removeEventListener('models-changed', bump);
+  }, []);
 
   const onPresetVoiceChange = (value: string) => {
     setPresetVoice(value);

@@ -24,7 +24,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 import db_service
 import utils
-from model_profiles import get_tts_profile
+from model_profiles import get_realtime_profile, get_tts_profile
+from services.pipeline import STS_PENDING
 from utils import STT, LLM, create_opus_packetizer, normalize_tts_backend, is_thinking_model
 from engine.characters import build_llm_messages, build_runtime_context, build_system_prompt
 from engine.conversation import build_context_history
@@ -71,6 +72,11 @@ def _configure_pipeline_defaults(app: FastAPI) -> None:
             db_service.db_service.set_setting("tts_backend", "qwen3-tts")
         app.state.tts_backend = normalize_tts_backend(stored or "qwen3-tts")
         record_tts_capabilities(app.state.tts_backend)
+    if not hasattr(app.state, "sts_backend"):
+        sts = get_realtime_profile(db_service.db_service.get_setting("sts_backend"))
+        app.state.sts_backend = sts.id if sts else None
+        if sts:
+            record_tts_capabilities(sts.id)
     if not hasattr(app.state, "silence_threshold"):
         app.state.silence_threshold = 0.03
     if not hasattr(app.state, "silence_duration"):
@@ -98,6 +104,7 @@ async def ensure_voice_pipeline(app: FastAPI) -> VoicePipeline:
             llm_model=app.state.llm_model,
             tts_ref_audio=None,
             tts_backend=app.state.tts_backend,
+            sts_backend=app.state.sts_backend,
             silence_threshold=app.state.silence_threshold,
             silence_duration=app.state.silence_duration,
             streaming_interval=safe_interval,
@@ -335,7 +342,7 @@ async def websocket_unified(websocket: WebSocket, client_type: str = Query(defau
         except Exception:
             pass
 
-        tts_be = normalize_tts_backend(getattr(pipeline, "tts_backend", None) or db_service.db_service.get_setting("tts_backend") or "qwen3-tts")
+        tts_be = getattr(pipeline, "sts_backend", None) or normalize_tts_backend(getattr(pipeline, "tts_backend", None) or db_service.db_service.get_setting("tts_backend") or "qwen3-tts")
 
         constraints = build_behavior_constraints(
             tts_backend=tts_be, experience_type=exp_type,
@@ -348,12 +355,24 @@ async def websocket_unified(websocket: WebSocket, client_type: str = Query(defau
             personality_prompt=getattr(personality, "prompt", None),
             user_context=user_ctx, runtime=runtime, extra_system_prompt=constraints,
         )
+        # Speech-to-speech reads the whole prompt again every turn, and a long history
+        # added about a second to each reply, so it keeps only the recent exchange.
+        short = bool(getattr(pipeline, "sts", None))
+        if short:
+            # Without this Ming narrates the character in third person ("Paddington
+            # would smile and say...") instead of speaking as them.
+            name = getattr(personality, "name", None) or "the character"
+            sys_prompt += (
+                f"\n\nSpeak in the first person as {name} (say 'I', never refer to yourself by name). "
+                "Never narrate or describe your own actions. Say only the words you would speak aloud."
+            )
+        max_history = 12 if short else 80
         history = build_context_history(
             db_service=db_service.db_service, current_session_id=session_id,
             user_id=user_id, personality_id=personality_id,
-            max_history_messages=80, max_prior_sessions=6,
+            max_history_messages=max_history, max_prior_sessions=1 if short else 6,
         )
-        return build_llm_messages(system_prompt=sys_prompt, history=history, user_text=user_text, max_history_messages=80)
+        return build_llm_messages(system_prompt=sys_prompt, history=history, user_text=user_text, max_history_messages=max_history)
 
     def _has_prior_history_for_user_and_experience() -> bool:
         if not user_id or not personality_id:
@@ -414,15 +433,15 @@ async def websocket_unified(websocket: WebSocket, client_type: str = Query(defau
 
     def _preset_voice():
         # Re-read per utterance so a pick made in the dock applies mid-chat.
-        return resolve_preset_voice(getattr(pipeline, "tts_backend", None), personality_id)
+        return resolve_preset_voice(getattr(pipeline, "sts_backend", None) or getattr(pipeline, "tts_backend", None), personality_id)
 
-    async def _send_audio_esp32(text: str, cancel: asyncio.Event | None = None):
-        """Stream TTS audio as Opus packets to ESP32."""
+    async def _send_audio_esp32(text: str, cancel: asyncio.Event | None = None, source=None):
+        """Stream TTS audio as Opus packets to ESP32. `source` is audio already rendered by a speech-to-speech model."""
         ref_audio, ref_text = _voice_refs()
         opus_packets: list[bytes] = []
         opus = create_opus_packetizer(lambda pkt: opus_packets.append(pkt))
         try:
-            async for chunk in pipeline.synthesize_speech(text, cancel, ref_audio_path=ref_audio, ref_text=ref_text, voice=_preset_voice()):
+            async for chunk in source or pipeline.synthesize_speech(text, cancel, ref_audio_path=ref_audio, ref_text=ref_text, voice=_preset_voice()):
                 if (cancel and cancel.is_set()) or not ws_open:
                     break
                 buf = bytearray(chunk)
@@ -439,12 +458,12 @@ async def websocket_unified(websocket: WebSocket, client_type: str = Query(defau
                     break
             opus.close()
 
-    async def _send_audio_desktop(text: str, cancel: asyncio.Event | None = None, prebuffer_bytes: int = 0):
-        """Stream TTS audio as base64 JSON to desktop."""
+    async def _send_audio_desktop(text: str, cancel: asyncio.Event | None = None, prebuffer_bytes: int = 0, source=None):
+        """Stream TTS audio as base64 JSON to desktop. `source` is audio already rendered by a speech-to-speech model."""
         ref_audio, ref_text = _voice_refs()
         buffered = bytearray()
         started = prebuffer_bytes == 0
-        async for chunk in pipeline.synthesize_speech(text, cancel, ref_audio_path=ref_audio, ref_text=ref_text, voice=_preset_voice()):
+        async for chunk in source or pipeline.synthesize_speech(text, cancel, ref_audio_path=ref_audio, ref_text=ref_text, voice=_preset_voice()):
             if (cancel and cancel.is_set()) or not ws_open:
                 break
             if not started:
@@ -459,7 +478,7 @@ async def websocket_unified(websocket: WebSocket, client_type: str = Query(defau
         if buffered:
             await websocket.send_text(json.dumps({"type": "audio", "data": base64.b64encode(bytes(buffered)).decode()}))
 
-    async def _emit_ai_turn(ai_text: str, for_esp32: bool):
+    async def _emit_ai_turn(ai_text: str, for_esp32: bool, source=None):
         if not ai_text or cancel_event.is_set() or not ws_open:
             return
         if for_esp32:
@@ -469,7 +488,7 @@ async def websocket_unified(websocket: WebSocket, client_type: str = Query(defau
                 cancel_event.set()
                 return
             try:
-                await _send_audio_esp32(ai_text, cancel_event)
+                await _send_audio_esp32(ai_text, cancel_event, source=source)
             except Exception:
                 cancel_event.set()
             try:
@@ -483,7 +502,7 @@ async def websocket_unified(websocket: WebSocket, client_type: str = Query(defau
                 cancel_event.set()
                 return
             try:
-                await _send_audio_desktop(ai_text, cancel_event)
+                await _send_audio_desktop(ai_text, cancel_event, source=source)
             except Exception:
                 cancel_event.set()
             try:
@@ -546,7 +565,8 @@ async def websocket_unified(websocket: WebSocket, client_type: str = Query(defau
         speech_frames: list[bytes] = []
         is_speaking = False
         silence_count = 0
-        SILENCE_FRAMES = int(1.5 / (vad_frame_ms / 1000))
+        # A speech-to-speech model has no transcript stage to hide a long wait behind.
+        SILENCE_FRAMES = int((0.7 if pipeline.sts else 1.5) / (vad_frame_ms / 1000))
 
     # --- Streaming response pipeline ---
 
@@ -575,6 +595,84 @@ async def websocket_unified(websocket: WebSocket, client_type: str = Query(defau
             buffer = ""
         return chunks, buffer
 
+    async def _respond_speech_to_speech(
+        llm_messages, for_esp32: bool, deferred: bool, heard: bool, max_tokens: int | None,
+    ) -> str:
+        """One turn through a speech-to-speech model: no LLM or TTS stage. It listens
+        to the audio and answers, speaking the reply a clause or sentence at a time so
+        the first sound comes before the reply is finished. The transcript is only
+        produced here because the model answers from the audio, not from text."""
+        if not heard:
+            pipeline.last_user_pcm = None
+        heard_pcm = pipeline.last_user_pcm
+        ref_audio, _ = _voice_refs()
+
+        # Shown and logged ahead of the reply, so the chat reads in order. Costs ~0.2 s.
+        if deferred and heard_pcm:
+            try:
+                heard_text = await pipeline.transcribe_sts(heard_pcm)
+            except Exception as e:
+                logger.warning(f"{label} Transcription failed: {e}")
+                heard_text = ""
+            if heard_text:
+                logger.info(f"{label} Transcript: {heard_text}")
+                if not for_esp32:
+                    with suppress(Exception):
+                        await websocket.send_text(json.dumps({"type": "transcription", "text": heard_text}))
+                with suppress(Exception):
+                    db_service.db_service.log_conversation(role="user", transcript=heard_text, session_id=session_id)
+        if cancel_event.is_set():
+            return ""
+
+        spoken: list[str] = []
+
+        async def _audio():
+            async for kind, payload in pipeline.converse_speech(
+                llm_messages, cancel_event, ref_audio_path=ref_audio, voice=_preset_voice(),
+                use_heard_audio=heard, **({"max_tokens": max_tokens} if max_tokens else {}),
+            ):
+                if kind == "text":
+                    segment = sanitize_spoken_text(payload, allow_paralinguistic=False).strip()
+                    if segment:
+                        spoken.append(segment)
+                        if not for_esp32:
+                            with suppress(Exception):
+                                await websocket.send_text(json.dumps({"type": "response_delta", "text": segment + " "}))
+                else:
+                    yield payload
+
+        if for_esp32:
+            try:
+                await websocket.send_json({"type": "server", "msg": "RESPONSE.CREATED", "volume_control": volume})
+            except Exception:
+                cancel_event.set()
+                return ""
+        try:
+            if for_esp32:
+                await _send_audio_esp32("", cancel_event, source=_audio())
+            else:
+                await _send_audio_desktop("", cancel_event, source=_audio())
+        except Exception as e:
+            logger.error(f"{label} Speech-to-speech error: {e}")
+            cancel_event.set()
+
+        reply = " ".join(spoken).strip()
+        if for_esp32:
+            with suppress(Exception):
+                await websocket.send_json({"type": "server", "msg": "RESPONSE.COMPLETE"})
+        else:
+            if reply:
+                with suppress(Exception):
+                    await websocket.send_text(json.dumps({"type": "response", "text": reply}))
+            with suppress(Exception):
+                await websocket.send_text(json.dumps({"type": "audio_end"}))
+        if not reply:
+            return ""
+        logger.info(f"{label} STS response: {reply}")
+        with suppress(Exception):
+            db_service.db_service.log_conversation(role="ai", transcript=reply, session_id=session_id)
+        return reply
+
     async def process_transcription_and_respond(
         transcription: str,
         for_esp32: bool,
@@ -594,7 +692,9 @@ async def websocket_unified(websocket: WebSocket, client_type: str = Query(defau
             return ""
         logger.info(f"{label} Transcript: {transcription}")
 
-        echo_input = not bedtime_autoplay and not is_greeting
+        # Ming answers from the audio, so its transcript arrives after the reply.
+        deferred = transcription == STS_PENDING and bool(getattr(pipeline, "sts", None))
+        echo_input = not bedtime_autoplay and not is_greeting and not deferred
 
         if for_esp32 and echo_input:
             try:
@@ -610,7 +710,7 @@ async def websocket_unified(websocket: WebSocket, client_type: str = Query(defau
         cancel_event.clear()
         llm_messages = _build_llm_context(transcription)
 
-        if not bedtime_autoplay:
+        if not bedtime_autoplay and not deferred:
             try:
                 db_service.db_service.log_conversation(
                     role="user",
@@ -619,6 +719,12 @@ async def websocket_unified(websocket: WebSocket, client_type: str = Query(defau
                 )
             except Exception:
                 pass
+
+        if getattr(pipeline, "sts", None):
+            return await _respond_speech_to_speech(
+                llm_messages, for_esp32, deferred=deferred, heard=not (is_greeting or bedtime_autoplay),
+                max_tokens=max_tokens,
+            )
 
         tts_be = normalize_tts_backend(getattr(pipeline, "tts_backend", None))
         tts_profile = get_tts_profile(tts_be)

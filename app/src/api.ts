@@ -447,4 +447,49 @@ export const api = {
       }
     }
   },
+
+  /** Switch to a speech-to-speech model, or pass "" to go back to LLM + STT + TTS. */
+  switchSts: async function* (stsBackend: string): AsyncGenerator<{
+    stage: "downloading" | "loading" | "complete" | "error";
+    progress?: number;
+    message?: string;
+    error?: string;
+  }> {
+    const res = await fetch(`${API_BASE}/models/switch-sts`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sts_backend: stsBackend }),
+    });
+    if (!res.ok || !res.body) {
+      const text = await res.text().catch(() => "");
+      yield { stage: "error", error: text || `Request failed: ${res.status}` };
+      return;
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          yield JSON.parse(line);
+        } catch {
+          // Skip malformed lines
+        }
+      }
+    }
+    if (buffer.trim()) {
+      try {
+        yield JSON.parse(buffer);
+      } catch {
+        // Skip malformed data
+      }
+    }
+  },
 };

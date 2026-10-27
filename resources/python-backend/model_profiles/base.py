@@ -53,6 +53,11 @@ class TtsProfile:
     # Constructor kwargs for the engine (temperature, top_k, ...).
     params: dict = field(default_factory=dict)
 
+    # Extra HF repos the engine reads at generation time, as (repo, revision). They are
+    # downloaded with the model so generating never needs the network (the Mac has no
+    # internet while it is joined to the toy's WiFi).
+    companion_repos: tuple[tuple[str, str], ...] = ()
+
     # False when the model only speaks built-in voices and cannot clone a reference clip.
     voice_cloning: bool = True
     # Built-in voices the user can pick per character, as (id, label). The id is
@@ -108,11 +113,21 @@ class LlmProfile:
 
 @dataclass(frozen=True)
 class RealtimeProfile:
+    """A speech-to-speech model. While one is selected it replaces the whole
+    STT -> LLM -> TTS chain, so the LLM, STT and TTS pickers are disabled."""
+
     id: str
     label: str
     repo: str
+    engine: str  # key into the engine classes in sts.py
     aliases: tuple[str, ...] = ()
+    ram_gb: int = 0
+    disk_gb: int = 0
+    quality: str = ""
     note: str = ""
-    # Realtime (speech-to-speech) models replace the STT -> LLM -> TTS chain, so
-    # they carry their own system prompt scheme.
-    prompt_scheme: str = ""
+    # Constructor kwargs for the engine.
+    params: dict = field(default_factory=dict)
+
+    # False when the model only speaks built-in voices and cannot clone a reference clip.
+    voice_cloning: bool = True
+    preset_voices: tuple[tuple[str, str], ...] = ()

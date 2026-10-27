@@ -9,7 +9,8 @@ from mlx_lm.tokenizer_utils import NaiveStreamingDetokenizer
 from mlx_lm.utils import load as load_llm
 from mlx_audio.stt import load as load_stt
 
-from model_profiles import get_llm_profile, get_tts_profile
+from model_profiles import get_llm_profile, get_realtime_profile, get_tts_profile
+from sts import MingSTS
 from tts import BreezeTTS, ChatterboxTTS, GenericTTS, PhononTTS, Qwen3TTS
 from utils import STT, LLM, resolve_local_model_source, strip_reasoning
 
@@ -19,6 +20,10 @@ TTS_ENGINES = {
     "breeze": BreezeTTS,
     "generic": GenericTTS,
     "phonon": PhononTTS,
+}
+
+STS_ENGINES = {
+    "ming": MingSTS,
 }
 
 try:
@@ -73,7 +78,13 @@ def _is_unsupported_thinking_kw_error(exc: Exception) -> bool:
     )
 
 
+# Stand-in transcript while a speech-to-speech model is still answering the audio.
+STS_PENDING = "[voice]"
+
+
 class VoicePipeline:
+    MIN_UTTERANCE_BYTES = int(16_000 * 2 * 0.4)  # shorter than 0.4 s is noise, not speech
+
     def __init__(
         self,
         silence_threshold=0.03,
@@ -86,6 +97,7 @@ class VoicePipeline:
         llm_model=LLM,
         tts_ref_audio: str | None = None,
         tts_backend: str = "qwen3-tts",
+        sts_backend: str | None = None,
     ):
         self.silence_threshold = silence_threshold
         self.silence_duration = silence_duration
@@ -98,9 +110,16 @@ class VoicePipeline:
         self.llm_model = llm_model
         self.tts_ref_audio = tts_ref_audio
         self.tts_backend = tts_backend
+        self.sts_backend = sts_backend
         self.llm_backend = "lm"
         self.llm = None
         self.tokenizer = None
+        self.stt = None
+        self.tts = None
+        self.sts = None
+        # The user's last utterance (16 kHz int16 PCM), kept so a speech-to-speech
+        # model can hear it instead of reading the transcript.
+        self.last_user_pcm: bytes | None = None
         self.disable_thinking = _env_flag_with_default_true("MLX_DISABLE_THINKING")
 
         self.llm_lock = asyncio.Lock()
@@ -108,11 +127,51 @@ class VoicePipeline:
         self.tts_lock = asyncio.Lock()
 
     async def init_models(self):
-        self.llm, self.tokenizer, self.llm_backend = await self.load_llm_backend(
-            self.llm_model
+        # A speech-to-speech model does the whole turn, so the chain stays unloaded.
+        if get_realtime_profile(self.sts_backend):
+            await self._init_sts()
+            return
+        await self._init_chain()
+
+    async def _init_chain(self):
+        if self.llm is None:
+            self.llm, self.tokenizer, self.llm_backend = await self.load_llm_backend(
+                self.llm_model
+            )
+        if self.stt is None:
+            self.stt = await asyncio.to_thread(lambda: load_stt(resolve_local_model_source(self.stt_model_id), strict=False))
+        if self.tts is None:
+            await self._init_tts()
+
+    async def _init_sts(self):
+        profile = get_realtime_profile(self.sts_backend)
+        self.sts_backend = profile.id
+        self.sts = STS_ENGINES[profile.engine](
+            model_id=profile.repo,
+            output_sample_rate=self.output_sample_rate,
+            **profile.params,
         )
-        self.stt = await asyncio.to_thread(lambda: load_stt(resolve_local_model_source(self.stt_model_id), strict=False))
-        await self._init_tts()
+        await asyncio.to_thread(self.sts.load)
+
+    async def set_sts_backend(self, backend: str | None) -> str | None:
+        """Switch to a speech-to-speech model, or back to the chain with None.
+
+        Only one side stays in memory: entering STS drops the LLM, STT and TTS,
+        leaving it drops the STS model and loads them again.
+        """
+        profile = get_realtime_profile(backend)
+        async with self.llm_lock, self.stt_lock, self.tts_lock:
+            if profile:
+                self.llm = self.tokenizer = self.stt = self.tts = None
+                mx.clear_cache()
+                self.sts_backend = profile.id
+                await self._init_sts()
+            else:
+                self.sts = None
+                self.sts_backend = None
+                mx.clear_cache()
+                await self._init_chain()
+        return self.sts_backend
 
     def _load_llm_backend_sync(self, model_repo: str):
         # Prefer the already-downloaded local snapshot so loading works offline and
@@ -404,9 +463,75 @@ class VoicePipeline:
         audio = (
             np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
         )
+        if self.sts:
+            # Ming answers from the audio itself, so the reply must not wait for a
+            # transcript. The server transcribes after the reply (transcribe_sts).
+            if len(audio_bytes) < self.MIN_UTTERANCE_BYTES:
+                return ""
+            self.last_user_pcm = audio_bytes
+            return STS_PENDING
         async with self.stt_lock:
             result = await asyncio.to_thread(self.stt.generate, mx.array(audio))
         return result.text.strip()
+
+    async def transcribe_sts(self, audio_bytes: bytes) -> str:
+        async with self.stt_lock:
+            return await asyncio.to_thread(self.sts.transcribe, audio_bytes)
+
+    async def converse_speech(
+        self,
+        messages,
+        cancel_event: asyncio.Event = None,
+        ref_audio_path: str | None = None,
+        voice: str | None = None,
+        max_tokens: int = 120,
+        use_heard_audio: bool = True,
+    ):
+        """One speech-to-speech turn, as ("text", segment) and ("audio", pcm) items in order.
+
+        The model writes the reply and speaks it a clause or sentence at a time, so the
+        first sound comes before the reply is finished.
+        """
+        if not self.sts:
+            raise RuntimeError("Speech-to-speech model not loaded")
+        profile = get_realtime_profile(self.sts_backend)
+        if not profile.voice_cloning:
+            ref_audio_path = None
+        # Built-in voices only apply when the character has no reference clip.
+        voice = voice if voice and not ref_audio_path else None
+        pcm = self.last_user_pcm if use_heard_audio else None
+        queue = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+        stream_error: list[Exception] = []
+
+        def _run():
+            try:
+                for item in self.sts.converse(
+                    messages, user_pcm=pcm, max_tokens=max_tokens,
+                    ref_audio_path=ref_audio_path, voice=voice,
+                ):
+                    if cancel_event and cancel_event.is_set():
+                        break
+                    loop.call_soon_threadsafe(queue.put_nowait, item)
+            except Exception as e:
+                stream_error.append(e)
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, None)
+
+        async with self.llm_lock, self.tts_lock:
+            task = asyncio.create_task(asyncio.to_thread(_run))
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    if cancel_event and cancel_event.is_set():
+                        break
+                    yield item
+            finally:
+                await task
+                if stream_error:
+                    raise RuntimeError(f"Speech-to-speech failed: {stream_error[0]}")
 
     async def generate_response(
         self,

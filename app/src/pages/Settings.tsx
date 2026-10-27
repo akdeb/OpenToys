@@ -19,6 +19,11 @@ type ModelConfig = {
     loaded: boolean;
     options?: TtsOption[];
   };
+  sts?: {
+    backend: string | null;
+    loaded: boolean;
+    options?: StsOption[];
+  };
 };
 
 type SystemProfile = {
@@ -38,6 +43,8 @@ type TtsOption = {
   quality: string;
   note: string;
 };
+
+type StsOption = TtsOption & { voiceCloning: boolean };
 
 type DepsProgress = {
   step: number;
@@ -74,6 +81,9 @@ export const Settings = () => {
   const [llmRepo, setLlmRepo] = useState('');
   const [ttsBackend, setTtsBackend] = useState<TtsBackendId>('qwen3-tts');
   const [savingTts, setSavingTts] = useState(false);
+  // '' means the LLM + STT + TTS chain is in use.
+  const [stsBackend, setStsBackend] = useState('');
+  const [savingSts, setSavingSts] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [ports, setPorts] = useState<string[]>([]);
   const [selectedPort, setSelectedPort] = useState<string>('');
@@ -98,9 +108,10 @@ export const Settings = () => {
   const [switchProgress, setSwitchProgress] = useState(0);
   const [switchMessage, setSwitchMessage] = useState('');
   const [switchError, setSwitchError] = useState<string | undefined>();
-  const [switchTarget, setSwitchTarget] = useState<'llm' | 'tts'>('llm');
+  const [switchTarget, setSwitchTarget] = useState<'llm' | 'tts' | 'sts'>('llm');
   const [pendingModelRepo, setPendingModelRepo] = useState<string>('');
   const [pendingTtsBackend, setPendingTtsBackend] = useState<TtsBackendId | ''>('');
+  const [pendingSts, setPendingSts] = useState<string | null>(null);
 
   const isLikelyDevicePort = (port: string) => /\/dev\/(cu|tty)\.(usbserial|usbmodem)/i.test(port);
 
@@ -238,10 +249,13 @@ export const Settings = () => {
         api.getSetting('laptop_volume').catch(() => ({ key: 'laptop_volume', value: '70' })),
       ]);
       setModels(modelData);
+      // The dock's voice picker lives outside this page and depends on the active models.
+      window.dispatchEvent(new Event('models-changed'));
       setLlmRepo(modelData.llm.repo);
       const normalizedTts =
         modelData?.tts?.backend ?? 'qwen3-tts';
       setTtsBackend(normalizedTts);
+      setStsBackend(modelData?.sts?.backend ?? '');
       const raw = (volSetting as any)?.value;
       const parsed = raw != null ? Number(raw) : 70;
       setLaptopVolume(Number.isFinite(parsed) ? Math.max(0, Math.min(100, parsed)) : 70);
@@ -261,6 +275,7 @@ export const Settings = () => {
     setSwitchTarget('llm');
     setPendingModelRepo(llmRepo);
     setPendingTtsBackend('');
+    setPendingSts(null);
     setShowSwitchModal(true);
     setSwitchStage('downloading');
     setSwitchProgress(0);
@@ -276,6 +291,7 @@ export const Settings = () => {
       setSwitchTarget('tts');
       setPendingModelRepo('');
       setPendingTtsBackend(ttsBackend);
+      setPendingSts(null);
       setShowSwitchModal(true);
       setSwitchStage('downloading');
       setSwitchProgress(0);
@@ -287,6 +303,54 @@ export const Settings = () => {
       setError('Failed to update TTS backend.');
     } finally {
       setSavingTts(false);
+    }
+  };
+
+  // Applies as soon as the dropdown changes: there is no separate Update step.
+  const handleChangeSts = async (backend: string) => {
+    setStsBackend(backend);
+    try {
+      setSavingSts(true);
+      setSwitchTarget('sts');
+      setPendingModelRepo('');
+      setPendingTtsBackend('');
+      setPendingSts(backend);
+      setShowSwitchModal(true);
+      setSwitchStage('downloading');
+      setSwitchProgress(0);
+      setSwitchMessage('Starting...');
+      setSwitchError(undefined);
+      await performStsSwitch(backend);
+    } finally {
+      setSavingSts(false);
+    }
+  };
+
+  const performStsSwitch = async (backend: string) => {
+    try {
+      for await (const update of api.switchSts(backend)) {
+        if (update.stage === 'error') {
+          setSwitchStage('error');
+          setSwitchError(update.error);
+          setSwitchProgress(0);
+          setSwitchMessage('Failed');
+          await loadSettings(); // put the dropdown back to what is actually applied
+          return;
+        }
+
+        setSwitchStage(update.stage);
+        setSwitchProgress(update.progress ?? 0);
+        setSwitchMessage(update.message ?? '');
+
+        if (update.stage === 'complete') {
+          await loadSettings();
+        }
+      }
+    } catch (e: any) {
+      console.error('Speech-to-speech switch failed:', e);
+      setSwitchStage('error');
+      setSwitchError(e?.message || 'Unknown error');
+      await loadSettings();
     }
   };
 
@@ -355,6 +419,10 @@ export const Settings = () => {
     }
     if (switchTarget === 'tts' && pendingTtsBackend) {
       performTtsSwitch(pendingTtsBackend);
+      return;
+    }
+    if (switchTarget === 'sts' && pendingSts !== null) {
+      performStsSwitch(pendingSts);
     }
   };
 
@@ -423,6 +491,14 @@ export const Settings = () => {
 
   const ttsOptions: TtsOption[] = models?.tts?.options ?? [];
   const selectedTtsMeta = ttsOptions.find((o) => o.id === ttsBackend) || null;
+  const stsOptions: StsOption[] = models?.sts?.options ?? [];
+  const selectedStsMeta = stsOptions.find((o) => o.id === stsBackend) || null;
+  // A speech-to-speech model transcribes, answers and speaks on its own.
+  const stsSelected = !!selectedStsMeta;
+  // The chain stays locked while speech-to-speech is applied, even after picking "Off"
+  // in the dropdown, until that Update is pressed.
+  const stsApplied = !!models?.sts?.backend;
+  const chainLocked = stsSelected || stsApplied;
 
   return (
     <div className="settings-page space-y-6">
@@ -482,8 +558,53 @@ export const Settings = () => {
           </div>
         </div>
 
-        {/* LLM Section */}
+        {/* Speech-to-Speech Section */}
         <div className="settings-section pt-8 border-t border-gray-200 space-y-4">
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex items-center gap-2">
+              <Mic className="w-5 h-5" />
+              <h3 className="font-bold uppercase text-lg">Speech to Speech (STS)</h3>
+            </div>
+          </div>
+          <select
+            className="retro-input bg-white border border-gray-200 w-full"
+            value={stsBackend}
+            onChange={(e) => { void handleChangeSts(e.target.value); }}
+            disabled={showSwitchModal || savingSts || loading}
+          >
+            <option value="">Off (use LLM + STT + TTS)</option>
+            {stsOptions.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.name}
+              </option>
+            ))}
+          </select>
+          {selectedStsMeta ? (
+            <div className="text-xs text-gray-600">
+              ~{selectedStsMeta.ramGb}GB RAM · ~{selectedStsMeta.diskGb}GB Disk · {selectedStsMeta.quality}
+              {selectedStsMeta.note ? ` · ${selectedStsMeta.note}` : ''}
+              <div className="mt-1 font-bold">
+                The language model, speech recognition and voice engine below are turned off while this is on.
+              </div>
+            </div>
+          ) : (
+            <div className="text-xs text-gray-600">
+              All-in-one models listen, answer and speak by themselves, replacing the three models below.
+            </div>
+          )}
+          {models?.sts?.backend && (
+            <p className="text-[10px] mt-2 opacity-60">
+              {models.sts.loaded ? (
+                <span className="text-green-600 font-bold">● STS Active</span>
+              ) : (
+                <span className="text-red-500 font-bold">● STS Not Active</span>
+              )}
+            </p>
+          )}
+        </div>
+
+        {/* LLM Section */}
+        <div className={`settings-section pt-8 border-t border-gray-200 space-y-4 ${chainLocked ? 'opacity-50 pointer-events-none' : ''}`} aria-disabled={chainLocked}>
           <div className="flex items-center justify-between gap-4">
             <div className="flex items-center gap-2">
               <Brain className="w-5 h-5" />
@@ -491,7 +612,7 @@ export const Settings = () => {
             </div>
             <button
               onClick={handleSaveModel}
-              disabled={showSwitchModal || loading || !llmRepo || llmRepo === models?.llm.repo}
+              disabled={chainLocked || showSwitchModal || loading || !llmRepo || llmRepo === models?.llm.repo}
               className="retro-btn retro-btn-outline settings-action text-gray-900 disabled:opacity-50 flex items-center gap-2"
             >
               <Rss className="w-4 h-4" />
@@ -504,7 +625,7 @@ export const Settings = () => {
               <LlmSelector
                 value={llmRepo}
                 onChange={(repoId) => setLlmRepo(repoId)}
-                disabled={showSwitchModal || loading}
+                disabled={chainLocked || showSwitchModal || loading}
                 systemMemoryGb={systemProfile?.total_memory_gb ?? null}
                 label=""
               />
@@ -519,7 +640,7 @@ export const Settings = () => {
           </p>
         </div>
 
-        <div className="settings-section pt-8 border-t border-gray-200 space-y-4">
+        <div className={`settings-section pt-8 border-t border-gray-200 space-y-4 ${chainLocked ? 'opacity-50 pointer-events-none' : ''}`} aria-disabled={chainLocked}>
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Brain className="w-5 h-5" />
@@ -527,7 +648,7 @@ export const Settings = () => {
             </div>
             <button
               onClick={handleSaveTts}
-              disabled={savingTts || loading || ttsBackend === (models?.tts?.backend ?? 'qwen3-tts')}
+              disabled={chainLocked || savingTts || loading || ttsBackend === (models?.tts?.backend ?? 'qwen3-tts')}
               className="retro-btn retro-btn-outline settings-action text-gray-900 disabled:opacity-50 flex items-center gap-2"
             >
               <Rss className="w-4 h-4" />
@@ -538,7 +659,7 @@ export const Settings = () => {
             className="retro-input bg-white border border-gray-200 w-full"
             value={ttsBackend}
             onChange={(e) => setTtsBackend((e.target.value as TtsBackendId))}
-            disabled={savingTts || loading}
+            disabled={chainLocked || savingTts || loading}
           >
             {ttsOptions.map((opt) => (
               <option key={opt.id} value={opt.id}>
@@ -818,9 +939,9 @@ export const Settings = () => {
         progress={switchProgress}
         message={switchMessage}
         error={switchError}
-        title={switchTarget === 'tts' ? 'Switching Voice Engine' : 'Switching Model'}
-        downloadingLabel={switchTarget === 'tts' ? 'Downloading Voice Model' : 'Downloading Model'}
-        loadingLabel={switchTarget === 'tts' ? 'Loading Voice Weights' : 'Loading Weights'}
+        title={switchTarget === 'tts' ? 'Switching Voice Engine' : switchTarget === 'sts' ? 'Switching Speech Model' : 'Switching Model'}
+        downloadingLabel={switchTarget === 'tts' ? 'Downloading Voice Model' : switchTarget === 'sts' ? 'Downloading Speech Model' : 'Downloading Model'}
+        loadingLabel={switchTarget === 'tts' ? 'Loading Voice Weights' : switchTarget === 'sts' ? 'Loading Speech Weights' : 'Loading Weights'}
         onRetry={handleRetrySwitch}
         onClose={handleCloseModal}
       />

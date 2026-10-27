@@ -83,13 +83,18 @@ def preset_voice_key(tts_backend: str, personality_id: str) -> str:
     return f"preset_voice:{tts_backend}:{personality_id}"
 
 
+def _voice_profile(backend: Optional[str]):
+    """The speech-to-speech profile for `backend` if it is one, else the TTS profile."""
+    from model_profiles import get_realtime_profile, get_tts_profile
+
+    return get_realtime_profile(backend) or get_tts_profile(backend)
+
+
 def resolve_preset_voice(tts_backend: Optional[str], personality_id: Optional[str]) -> Optional[str]:
-    """The built-in voice the user picked for this character, if valid for the active TTS model."""
+    """The built-in voice the user picked for this character, if valid for the active voice model."""
     if not personality_id:
         return None
-    from model_profiles import get_tts_profile
-
-    profile = get_tts_profile(tts_backend)
+    profile = _voice_profile(tts_backend)
     if not profile.preset_voices:
         return None
     try:
@@ -102,13 +107,14 @@ def resolve_preset_voice(tts_backend: Optional[str], personality_id: Optional[st
 
 
 def record_tts_capabilities(tts_backend: Optional[str]) -> None:
-    """Persist whether the selected TTS model can clone voices (app_state: tts_voice_cloning)."""
-    from model_profiles import get_tts_profile
+    """Persist whether the active voice model can clone voices (app_state: tts_voice_cloning).
 
+    `tts_backend` may also be a speech-to-speech model id, which then speaks instead of the TTS.
+    """
     try:
         import db_service
 
-        profile = get_tts_profile(tts_backend)
+        profile = _voice_profile(tts_backend)
         db_service.db_service.set_setting("tts_voice_cloning", "1" if profile.voice_cloning else "0")
     except Exception as e:
         logger.warning("Failed to record TTS voice cloning capability: %s", e)

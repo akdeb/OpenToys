@@ -18,6 +18,8 @@ PROFILE = TtsProfile(
     quality="Fast",
     note="Gradium's 31M on-device TTS, runs on CPU with streaming. Apache 2.0.",
     params=dict(lang="en", quant="q8", voice="Zoey"),
+    # ptts loads each preset voice lazily from this repo, pinned to the revision it asks for.
+    companion_repos=(("gradium/phonon-voices", "da6c9ec0d47be8df5c87c730a3aa97187f3229c3"),),
     voice_cloning=False,
     preset_voices=PRESET_VOICES,
     cue_style=None,

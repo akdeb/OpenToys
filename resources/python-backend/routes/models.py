@@ -16,7 +16,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 import db_service
-from model_profiles import TTS_PROFILES, get_tts_profile
+from model_profiles import REALTIME_PROFILES, TTS_PROFILES, get_realtime_profile, get_tts_profile
 from services.voice_refs import record_tts_capabilities
 from utils import LLM, STT, normalize_tts_backend, resolve_local_model_source
 
@@ -134,6 +134,10 @@ async def get_models(request: Request):
         or db_service.db_service.get_setting("tts_backend")
         or "qwen3-tts"
     )
+    sts_profile = get_realtime_profile(
+        getattr(pipeline, "sts_backend", None) if pipeline else db_service.db_service.get_setting("sts_backend")
+    )
+    sts_backend = sts_profile.id if sts_profile else None
     tts_repo = None
     if pipeline and getattr(pipeline, "tts", None):
         tts_repo = getattr(pipeline.tts, "model_id", None)
@@ -168,6 +172,24 @@ async def get_models(request: Request):
             "backend": "whisper",
             "repo": STT,
             "loaded": pipeline is not None and pipeline.stt is not None,
+        },
+        # Speech-to-speech models replace the LLM, STT and TTS while one is active.
+        "sts": {
+            "backend": sts_backend,
+            "options": [
+                {
+                    "id": p.id,
+                    "name": p.label,
+                    "ramGb": p.ram_gb,
+                    "diskGb": p.disk_gb,
+                    "quality": p.quality,
+                    "note": p.note,
+                    "voiceCloning": p.voice_cloning,
+                    "presetVoices": [{"id": vid, "name": name} for vid, name in p.preset_voices],
+                }
+                for p in REALTIME_PROFILES
+            ],
+            "loaded": pipeline is not None and getattr(pipeline, "sts", None) is not None,
         },
     }
 
@@ -279,6 +301,13 @@ async def switch_model(request: Request, body: ModelSwitchRequest):
                     download_path[0] = snapshot_download(
                         repo_id=model_repo, local_files_only=False, max_workers=4,
                     )
+                    for profile in TTS_PROFILES:
+                        if profile.repo == model_repo:
+                            for companion, revision in profile.companion_repos:
+                                snapshot_download(
+                                    repo_id=companion, revision=revision,
+                                    local_files_only=False, max_workers=4,
+                                )
                 except Exception as e:
                     download_error[0] = str(e)
                 finally:
@@ -372,6 +401,105 @@ async def switch_model(request: Request, body: ModelSwitchRequest):
     )
 
 
+async def _stream_repo_download(repo: str, label: str):
+    """Yield progress dicts while making sure `repo` is in the local HF cache.
+
+    Ends with a stage "error" dict if the download fails.
+    """
+    yield {"stage": "downloading", "progress": 0.0, "message": f"Checking {label} cache..."}
+
+    local_source = await asyncio.to_thread(lambda: resolve_local_model_source(repo))
+    if os.path.isdir(local_source):
+        yield {
+            "stage": "downloading",
+            "progress": 1.0,
+            "message": f"Found cached {label}. No download needed.",
+        }
+    else:
+        from huggingface_hub import HfApi
+
+        try:
+            info = await asyncio.to_thread(
+                lambda: HfApi().model_info(repo, files_metadata=True)
+            )
+            siblings = [
+                sibling
+                for sibling in info.siblings
+                if _is_downloadable_model_file(getattr(sibling, "rfilename", ""))
+            ]
+            total_bytes = sum(
+                int(getattr(sibling, "size", 0) or 0)
+                for sibling in siblings
+            )
+            downloaded_bytes = 0
+            file_count = len(siblings)
+
+            for index, sibling in enumerate(siblings, start=1):
+                filename = sibling.rfilename
+                size = int(getattr(sibling, "size", 0) or 0)
+                if await asyncio.to_thread(lambda filename=filename: _hf_file_is_cached(repo, filename)):
+                    downloaded_bytes += size
+                    progress = (
+                        downloaded_bytes / total_bytes
+                        if total_bytes > 0
+                        else index / max(file_count, 1)
+                    )
+                    yield {
+                        "stage": "downloading",
+                        "progress": min(1.0, progress),
+                        "message": f"Using cached {filename} ({index}/{file_count})",
+                    }
+                    continue
+
+                baseline = (
+                    downloaded_bytes / total_bytes
+                    if total_bytes > 0
+                    else (index - 1) / max(file_count, 1)
+                )
+                yield {
+                    "stage": "downloading",
+                    "progress": min(0.99, baseline),
+                    "message": f"Downloading missing file {filename} ({index}/{file_count})...",
+                }
+                async for update in _download_hf_file_with_progress(
+                    repo,
+                    sibling,
+                    downloaded_before=downloaded_bytes,
+                    total_bytes=total_bytes,
+                ):
+                    yield update
+                downloaded_bytes += size
+                progress = (
+                    downloaded_bytes / total_bytes
+                    if total_bytes > 0
+                    else index / max(file_count, 1)
+                )
+                detail = (
+                    f"{_format_bytes(downloaded_bytes)} / {_format_bytes(total_bytes)}"
+                    if total_bytes > 0
+                    else f"{index}/{file_count} files"
+                )
+                yield {
+                    "stage": "downloading",
+                    "progress": min(1.0, progress),
+                    "message": f"Downloaded {filename} ({detail})",
+                }
+        except Exception as e:
+            yield {"stage": "error", "error": f"Download failed: {e}"}
+            return
+
+        yield {"stage": "downloading", "progress": 1.0, "message": "Download complete!"}
+
+
+async def _leave_sts(request: Request, pipeline) -> None:
+    """Turn speech-to-speech off. Picking an LLM or TTS model means the chain is wanted,
+    and leaving it on would keep the speech-to-speech model answering in its own voice."""
+    db_service.db_service.set_setting("sts_backend", "")
+    request.app.state.sts_backend = None
+    if pipeline and pipeline.sts_backend:
+        await pipeline.set_sts_backend(None)
+
+
 class TtsSwitchRequest(BaseModel):
     tts_backend: str
 
@@ -385,93 +513,15 @@ async def switch_tts_model(request: Request, body: TtsSwitchRequest):
 
     async def generate_progress():
         try:
-            yield json.dumps({"stage": "downloading", "progress": 0.0, "message": f"Checking {normalized_backend} cache..."}) + "\n"
-
-            local_source = await asyncio.to_thread(lambda: resolve_local_model_source(target_repo))
-            if os.path.isdir(local_source):
-                yield json.dumps({
-                    "stage": "downloading",
-                    "progress": 1.0,
-                    "message": f"Found cached {normalized_backend}. No download needed.",
-                }) + "\n"
-            else:
-                from huggingface_hub import HfApi
-
-                try:
-                    info = await asyncio.to_thread(
-                        lambda: HfApi().model_info(target_repo, files_metadata=True)
-                    )
-                    siblings = [
-                        sibling
-                        for sibling in info.siblings
-                        if _is_downloadable_model_file(getattr(sibling, "rfilename", ""))
-                    ]
-                    total_bytes = sum(
-                        int(getattr(sibling, "size", 0) or 0)
-                        for sibling in siblings
-                    )
-                    downloaded_bytes = 0
-                    file_count = len(siblings)
-
-                    for index, sibling in enumerate(siblings, start=1):
-                        filename = sibling.rfilename
-                        size = int(getattr(sibling, "size", 0) or 0)
-                        if await asyncio.to_thread(lambda filename=filename: _hf_file_is_cached(target_repo, filename)):
-                            downloaded_bytes += size
-                            progress = (
-                                downloaded_bytes / total_bytes
-                                if total_bytes > 0
-                                else index / max(file_count, 1)
-                            )
-                            yield json.dumps({
-                                "stage": "downloading",
-                                "progress": min(1.0, progress),
-                                "message": f"Using cached {filename} ({index}/{file_count})",
-                            }) + "\n"
-                            continue
-
-                        baseline = (
-                            downloaded_bytes / total_bytes
-                            if total_bytes > 0
-                            else (index - 1) / max(file_count, 1)
-                        )
-                        yield json.dumps({
-                            "stage": "downloading",
-                            "progress": min(0.99, baseline),
-                            "message": f"Downloading missing file {filename} ({index}/{file_count})...",
-                        }) + "\n"
-                        async for update in _download_hf_file_with_progress(
-                            target_repo,
-                            sibling,
-                            downloaded_before=downloaded_bytes,
-                            total_bytes=total_bytes,
-                        ):
-                            yield json.dumps(update) + "\n"
-                        downloaded_bytes += size
-                        progress = (
-                            downloaded_bytes / total_bytes
-                            if total_bytes > 0
-                            else index / max(file_count, 1)
-                        )
-                        detail = (
-                            f"{_format_bytes(downloaded_bytes)} / {_format_bytes(total_bytes)}"
-                            if total_bytes > 0
-                            else f"{index}/{file_count} files"
-                        )
-                        yield json.dumps({
-                            "stage": "downloading",
-                            "progress": min(1.0, progress),
-                            "message": f"Downloaded {filename} ({detail})",
-                        }) + "\n"
-                except Exception as e:
-                    yield json.dumps({"stage": "error", "error": f"Download failed: {e}"}) + "\n"
+            async for update in _stream_repo_download(target_repo, normalized_backend):
+                yield json.dumps(update) + "\n"
+                if update.get("stage") == "error":
                     return
-
-                yield json.dumps({"stage": "downloading", "progress": 1.0, "message": "Download complete!"}) + "\n"
             yield json.dumps({"stage": "loading", "progress": 0.0, "message": "Loading TTS weights..."}) + "\n"
 
             # Same as the LLM switch: with no pipeline yet, persist and move on.
             if not pipeline:
+                await _leave_sts(request, None)
                 db_service.db_service.set_setting("tts_backend", normalized_backend)
                 record_tts_capabilities(normalized_backend)
                 request.app.state.tts_backend = normalized_backend
@@ -481,7 +531,13 @@ async def switch_tts_model(request: Request, body: TtsSwitchRequest):
                 }) + "\n"
                 return
             try:
-                await pipeline.set_tts_backend(normalized_backend)
+                if pipeline.sts_backend:
+                    # Leaving speech-to-speech reloads the chain, TTS included, so point it
+                    # at the new backend first.
+                    pipeline.tts_backend = normalized_backend
+                    await _leave_sts(request, pipeline)
+                else:
+                    await pipeline.set_tts_backend(normalized_backend)
                 db_service.db_service.set_setting("tts_backend", normalized_backend)
                 record_tts_capabilities(normalized_backend)
                 request.app.state.tts_backend = normalized_backend
@@ -494,6 +550,59 @@ async def switch_tts_model(request: Request, body: TtsSwitchRequest):
             yield json.dumps({"stage": "complete", "progress": 1.0, "message": f"Switched to {normalized_backend}"}) + "\n"
         except Exception as e:
             logger.error(f"TTS switch failed: {e}")
+            yield json.dumps({"stage": "error", "error": str(e)}) + "\n"
+
+    return StreamingResponse(
+        generate_progress(), media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+class StsSwitchRequest(BaseModel):
+    # Empty turns speech-to-speech off and brings the LLM, STT and TTS back.
+    sts_backend: str = ""
+
+
+@router.post("/models/switch-sts")
+async def switch_sts_model(request: Request, body: StsSwitchRequest):
+    """Download a speech-to-speech model and swap it in, or switch back to the chain."""
+    pipeline = getattr(request.app.state, "pipeline", None)
+    profile = get_realtime_profile(body.sts_backend)
+    if body.sts_backend.strip() and not profile:
+        raise HTTPException(status_code=400, detail=f"Unknown speech-to-speech model {body.sts_backend!r}")
+    target = profile.id if profile else None
+
+    async def generate_progress():
+        try:
+            if profile:
+                async for update in _stream_repo_download(profile.repo, profile.id):
+                    yield json.dumps(update) + "\n"
+                    if update.get("stage") == "error":
+                        return
+            yield json.dumps({
+                "stage": "loading", "progress": 0.0,
+                "message": "Loading speech-to-speech weights..." if profile else "Loading LLM, STT and TTS...",
+            }) + "\n"
+
+            # With no pipeline yet there is nothing to swap; it loads the choice on first use.
+            if pipeline:
+                try:
+                    await pipeline.set_sts_backend(target)
+                except Exception as e:
+                    logger.error(f"Failed to switch speech-to-speech model: {e}")
+                    yield json.dumps({"stage": "error", "error": f"Failed to switch: {e}"}) + "\n"
+                    return
+
+            db_service.db_service.set_setting("sts_backend", target or "")
+            request.app.state.sts_backend = target
+            record_tts_capabilities(target or request.app.state.tts_backend)
+            yield json.dumps({"stage": "loading", "progress": 1.0, "message": "Loaded!"}) + "\n"
+            yield json.dumps({
+                "stage": "complete", "progress": 1.0,
+                "message": f"Switched to {target}" if target else "Switched back to LLM + STT + TTS",
+            }) + "\n"
+        except Exception as e:
+            logger.error(f"Speech-to-speech switch failed: {e}")
             yield json.dumps({"stage": "error", "error": str(e)}) + "\n"
 
     return StreamingResponse(
